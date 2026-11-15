@@ -399,6 +399,29 @@ class Serial(unittest.TestCase):
         with mock.patch.object(pssh.subprocess, "run", side_effect=KeyboardInterrupt), \
                 mock.patch("sys.stdout", new_callable=io.StringIO):
             self.assertEqual(pssh.serial_run(groups), 130)
+        with mock.patch.object(pssh.subprocess, "run", return_value=mock.Mock(returncode=0)), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(pssh.serial_run({"one": [Login("a")]}, color=True), 0)
+            # operations announce the login themselves
+            self.assertEqual(pssh.serial_run({"one": [Login("a")]}, announced=True), 0)
+        self.assertEqual(out.getvalue(), "\x1b[1;36m== a\x1b[m\n")
+
+    def test_a_serial_operation_is_announced_with_its_login(self):
+        entry = Login("a", via="dbx --", attributes={"mise": None})
+        script = pssh.login_script(entry, [UP], [], serial=True)
+        self.assertIn("\necho '== a[dbx]: up'\n", script)
+        self.assertIn("echo '== up: FAILED'", script)
+        script = pssh.login_script(entry, [UP], [], serial=True, color=True)
+        self.assertIn("\necho '\x1b[1;36m== a[dbx]\x1b[m: \x1b[1;33mup\x1b[m'\n", script)
+
+    def test_colour_is_for_a_terminal_and_gives_way_to_NO_COLOR(self):
+        with mock.patch("sys.stdout") as out, mock.patch.dict("os.environ", clear=True):
+            out.isatty.return_value = True
+            self.assertTrue(pssh.colors())
+            with mock.patch.dict("os.environ", {"NO_COLOR": "1"}):
+                self.assertFalse(pssh.colors())
+            out.isatty.return_value = False
+            self.assertFalse(pssh.colors())
 
 
 class Wrap(unittest.TestCase):
@@ -649,7 +672,9 @@ class Main(unittest.TestCase):
                             path_list=[PathInfo("p", attributes={"git": None})], ops=OPS.values())
         self.assertEqual(rc, 0)
         self.assertEqual(out.count("run p"), 1)
-        self.assertEqual(out.count("== up'"), 2)
+        # 'all' is serial: each announces its own login
+        self.assertIn("echo '== a: up'", out)
+        self.assertIn("== a[dbx]: up", out)
         self.assertNotIn("not contacted", out)
         # a plain run is not per path: the shared home takes part
         _, out, _, _ = dry(["-n", "true"], entries=entries)

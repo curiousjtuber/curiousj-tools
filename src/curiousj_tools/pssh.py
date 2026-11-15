@@ -79,9 +79,12 @@ where each runs and what, the entries' own commands under it.
 -s/--serial runs one login at a time, in the foreground, through `ssh -t`
 ('localhost': a local shell), each announced by "== LOGIN", so a command
 that asks questions -- a package manager, sudo -- can be answered; the
-output is not tagged. An operation with "serial = true" makes the run
-serial by itself. (xssh -o runs an operation in synchronized panes instead,
-one keystroke answering every login.)
+output is not tagged. With -o each operation is announced by
+"== LOGIN: NAME" instead, so a long run says at every step where it is.
+On a terminal the login and the name are coloured; NO_COLOR turns that
+off. An operation with "serial = true" makes the run serial by itself.
+(xssh -o runs an operation in synchronized panes instead, one keystroke
+answering every login.)
 
 A login's 'commands' in the lists file are for the shells xssh opens; pssh
 runs its command as given, on every login alike. A login's 'via' is pssh's:
@@ -126,6 +129,7 @@ explicitly.
 from __future__ import annotations
 
 import functools
+import os
 import shlex
 import shutil
 import subprocess
@@ -213,8 +217,20 @@ def home_call(name: str, cmd: str) -> list[str]:
     return [set_cmd(cmd), f'( eval "$cmd" ) || {{ echo {failed}; rc=1; }}']
 
 
-def header(name: str) -> str:
-    return "echo " + shlex.quote(f"== {name}")
+LOGIN_COLOR, OP_COLOR, RESET = "\x1b[1;36m", "\x1b[1;33m", "\x1b[m"
+
+
+def colors() -> bool:
+    """Whether the announcements of a serial run are coloured."""
+    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def announce(login: str, op: str | None = None, color: bool = False) -> str:
+    """The line a serial run starts a login with, or one of its operations:
+    "== LOGIN" or "== LOGIN: NAME", each part in its own colour when asked."""
+    if not color:
+        return f"== {login}" + (f": {op}" if op else "")
+    return f"{LOGIN_COLOR}== {login}{RESET}" + (f": {OP_COLOR}{op}{RESET}" if op else "")
 
 
 def script(lines: list[str]) -> str:
@@ -315,10 +331,16 @@ def per_path_command(op: Operation, p: PathInfo) -> str | None:
 
 
 def login_script(entry: Login, ops: list[Operation], path_list: list[PathInfo],
-                 clone: bool = False) -> str | None:
+                 clone: bool = False, serial: bool = False, color: bool = False) -> str | None:
     """The script running the operations that apply to the login, in order,
-    or None when none does."""
+    or None when none does. serial: each operation is announced with the
+    login, as announce() says, there being no tag on the lines to tell."""
     lines: list[str] = []
+
+    def header(name: str) -> str:
+        line = announce(tag(entry), name, color) if serial else f"== {name}"
+        return "echo " + shlex.quote(line)
+
     for op in ops:
         if op.per_path:
             if shares_home(entry) or not op.logins.matches(entry.attributes):
@@ -422,14 +444,16 @@ def serial_argv(login: str, cmd: str) -> list[str]:
     return ["sh", "-c", cmd] if login == "localhost" else ["ssh", "-t", login, cmd]
 
 
-def serial_run(groups: dict[str, list[Login]]) -> int:
+def serial_run(groups: dict[str, list[Login]], announced: bool = False,
+               color: bool = False) -> int:
     """Each login in turn, in the foreground: the number that failed; 130
-    when interrupted."""
+    when interrupted. announced: the commands say the login themselves."""
     failed = 0
     try:
         for line, entries in groups.items():
             for entry in entries:
-                print(f"== {tag(entry)}", flush=True)
+                if not announced:
+                    print(announce(tag(entry), color=color), flush=True)
                 if subprocess.run(serial_argv(entry.login, line)).returncode != 0:
                     failed += 1
     except KeyboardInterrupt:
@@ -496,6 +520,7 @@ def cli(opts: logins.LoginOpts, dry_run: bool, serial: bool, interactive: bool,
     paths = paths or clone or pick_paths or bool(path_attrs)
     skipped: list[str] = []  # tagged, so a host and its container tell apart
     why = "no operation applies"
+    color = not dry_run and colors()  # -n shows a script that can be pasted
     try:
         found = lists.load_all(opts.files) if ops else None  # a command: after need_parallel
         leaves = expand(list(ops), found.operations) if ops else []
@@ -513,7 +538,8 @@ def cli(opts: logins.LoginOpts, dry_run: bool, serial: bool, interactive: bool,
             path_list = (paths_list(found, pick_paths, path_attrs)
                          if any(op.per_path for op in leaves) else [])
             entries = logins.select(opts, found=found)
-            scripts = [(e, login_script(e, leaves, path_list, clone)) for e in entries]
+            scripts = [(e, login_script(e, leaves, path_list, clone, serial, color))
+                       for e in entries]
             skipped = list(dict.fromkeys(tag(e) for e, s in scripts if s is None))
             groups = runs([(e, s) for e, s in scripts if s], interactive, found)
         else:
@@ -554,7 +580,7 @@ def cli(opts: logins.LoginOpts, dry_run: bool, serial: bool, interactive: bool,
     except ToolError as e:
         print(f"pssh: {e}", file=sys.stderr)
         return cmdline.EXIT_ERROR
-    return serial_run(groups) if serial else parallel_run(groups)
+    return serial_run(groups, bool(ops), color) if serial else parallel_run(groups)
 
 
 def main(argv: list[str] | None = None) -> int:

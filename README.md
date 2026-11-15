@@ -365,7 +365,8 @@ xssh -o system-update --stay         # the same, a synchronized pane per login i
 
 A command that asks questions -- a package manager, `sudo` -- cannot be answered under
 parallel. `pssh -s` runs one login at a time in the foreground through `ssh -t` instead, each
-announced by `== LOGIN`, and an operation with `serial = true` does that by itself. `xssh -o`
+announced by `== LOGIN` -- with `-o`, each operation by `== LOGIN: NAME`, coloured on a
+terminal unless `NO_COLOR` is set -- and an operation with `serial = true` does that by itself. `xssh -o`
 opens a synchronized pane per login the operation applies to, runs it there, then runs the
 login's `commands` as a plain pane would (a shell, when it has none): one keystroke answers every
 login, which suits a question every host asks alike; where
