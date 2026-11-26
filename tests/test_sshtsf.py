@@ -1216,7 +1216,7 @@ class TestProbes(ConfigDirMixin, unittest.TestCase):
             self.assertEqual(rows, [])
             self.assertIn("cannot run ssh", why)
             self.assertEqual(sshtsf.remote_dirs("devbox"), [])
-            self.assertEqual(sshtsf.waypipe_remote("devbox"), ("", False))
+            self.assertEqual(sshtsf.waypipe_remote("devbox"), ("", False, ""))
             rc, out, _ = run_capture(["-L", "devbox"])
             self.assertEqual(rc, 0)
             self.assertIn("devbox:\n    (cannot run ssh:", out)
@@ -1233,6 +1233,16 @@ class TestProbes(ConfigDirMixin, unittest.TestCase):
 
 
 SATELLITE = " || exit 1; command -v xwayland-satellite || exit 3"
+
+
+def satellite_beside(word: str) -> str:
+    """The probe's tail for a waypipe named by path: the satellite on the
+    PATH, or else at word, which answers with its own exit code."""
+    return (f" || exit 1; command -v xwayland-satellite || test -x {word} || exit 3; "
+            "command -v xwayland-satellite || exit 4")
+
+
+WP_BESIDE = satellite_beside("/opt/wp/bin/xwayland-satellite")
 
 
 class TestEcfChain(ConfigDirMixin, unittest.TestCase):
@@ -1323,17 +1333,17 @@ class TestWaypipeRemoteProbe(unittest.TestCase):
 
     def test_present_with_satellite(self):
         answer, argv = self.probe(0)
-        self.assertEqual(answer, ("", True))
+        self.assertEqual(answer, ("", True, ""))
         self.assertEqual(argv, PROBE + ["-o", "BatchMode=yes", "devbox",
                                         "command -v waypipe" + SATELLITE])
 
     def test_present_without_satellite(self):
         answer, _ = self.probe(3)
-        self.assertEqual(answer, ("", False))
+        self.assertEqual(answer, ("", False, ""))
 
     def test_missing(self):
         answer, _ = self.probe(1)
-        self.assertEqual(answer, ("no waypipe on the non-interactive PATH of devbox", False))
+        self.assertEqual(answer, ("no waypipe on the non-interactive PATH of devbox", False, ""))
         self.assertEqual(self.probe(127)[0].missing,
                          "no waypipe on the non-interactive PATH of devbox")
 
@@ -1341,21 +1351,45 @@ class TestWaypipeRemoteProbe(unittest.TestCase):
         # A yes for waypipe, which the connection judges for itself; a no
         # for --xwls, which would otherwise set a DISPLAY nothing serves.
         answer, _ = self.probe(255)
-        self.assertEqual(answer, ("", False))
+        self.assertEqual(answer, ("", False, ""))
 
     def test_timeout_is_not_an_answer(self):
         with mock.patch.object(sshtsf.subprocess, "run",
                                side_effect=sshtsf.subprocess.TimeoutExpired("ssh", 20)):
-            self.assertEqual(sshtsf.waypipe_remote("devbox"), ("", False))
+            self.assertEqual(sshtsf.waypipe_remote("devbox"), ("", False, ""))
 
     def test_remote_bin_is_probed_instead_of_path(self):
         answer, argv = self.probe(1, ["--compress", "zstd", "--remote-bin", "/opt/wp/bin/waypipe"])
-        self.assertEqual(argv[-1], "test -x /opt/wp/bin/waypipe" + SATELLITE)
+        self.assertEqual(argv[-1], "test -x /opt/wp/bin/waypipe" + WP_BESIDE)
         self.assertEqual(answer.missing, "/opt/wp/bin/waypipe is not executable on devbox")
 
     def test_remote_bin_with_equals(self):
         _, argv = self.probe(0, ["--remote-bin=/opt/wp/bin/waypipe"])
-        self.assertEqual(argv[-1], "test -x /opt/wp/bin/waypipe" + SATELLITE)
+        self.assertEqual(argv[-1], "test -x /opt/wp/bin/waypipe" + WP_BESIDE)
+
+    def test_satellite_beside_remote_bin(self):
+        opts = ["--remote-bin", "/opt/wp/bin/waypipe"]
+        self.assertEqual(self.probe(4, opts)[0], ("", True, "/opt/wp/bin"))
+        # On the PATH, or nowhere: nothing for the server's PATH either way.
+        self.assertEqual(self.probe(0, opts)[0], ("", True, ""))
+        self.assertEqual(self.probe(3, opts)[0], ("", False, ""))
+
+    def test_a_probe_that_cannot_ask_still_names_the_directory(self):
+        # ... for a host whose xwls = true forces the option regardless.
+        opts = ["--remote-bin", "/opt/wp/bin/waypipe"]
+        self.assertEqual(self.probe(255, opts)[0], ("", False, "/opt/wp/bin"))
+        with mock.patch.object(sshtsf, "WAYPIPE_OPTS", opts), \
+             mock.patch.object(sshtsf.subprocess, "run",
+                               side_effect=sshtsf.subprocess.TimeoutExpired("ssh", 20)):
+            self.assertEqual(sshtsf.waypipe_remote("devbox"), ("", False, "/opt/wp/bin"))
+
+    def test_only_a_path_has_a_directory_to_look_in(self):
+        for remote_bin in ("waypipe-git", "env FOO=1 /opt/wp/bin/waypipe"):
+            answer, argv = self.probe(4, ["--remote-bin", remote_bin])
+            self.assertTrue(argv[-1].endswith(SATELLITE), argv[-1])
+            self.assertEqual(answer.beside, "")
+        self.assertEqual(sshtsf.waypipe_bin_dir("/waypipe"), "/")
+        self.assertEqual(sshtsf.waypipe_bin_dir("~/waypipe"), "~")
 
     def test_via_asks_inside_the_container(self):
         answer, argv = self.probe(1, via="distrobox enter dev --")
@@ -1372,14 +1406,15 @@ class TestWaypipeRemoteProbe(unittest.TestCase):
             answer = sshtsf.waypipe_remote("devbox", "distrobox enter dev --",
                                            "~/.local/bin/waypipe")
         self.assertEqual(run.call_args.args[0][-1],
-                         'test -x "$HOME"/.local/bin/waypipe' + SATELLITE)
+                         'test -x "$HOME"/.local/bin/waypipe'
+                         + satellite_beside('"$HOME"/.local/bin/xwayland-satellite'))
         self.assertEqual(answer.missing, "~/.local/bin/waypipe is not executable on devbox")
 
     def test_via_with_remote_bin(self):
         _, argv = self.probe(0, ["--remote-bin", "/opt/wp/bin/waypipe"],
                              via="distrobox enter dev --")
         self.assertEqual(argv[-1], "distrobox enter dev -- sh -c "
-                         + shlex.quote("test -x /opt/wp/bin/waypipe" + SATELLITE))
+                         + shlex.quote("test -x /opt/wp/bin/waypipe" + WP_BESIDE))
 
 
 class TestXwls(ConfigDirMixin, unittest.TestCase):
@@ -1389,18 +1424,20 @@ class TestXwls(ConfigDirMixin, unittest.TestCase):
         super().setUp()
         sshtsf.save_config(SAMPLE)
 
-    def dry_run(self, satellite: bool, xwls=None, opts=()) -> tuple[str, str]:
+    def dry_run(self, satellite: bool, xwls=None, opts=(), beside="",
+                **host) -> tuple[str, str]:
         cfg = sshtsf.load_config()
         cfg["hosts"]["devbox"]["sessions"]["api"]["waypipe"] = True
         if xwls is not None:
             cfg["hosts"]["devbox"]["xwls"] = xwls
+        cfg["hosts"]["devbox"].update(host)
         sshtsf.save_config(cfg)
         with mock.patch.object(sshtsf, "WAYPIPE_OPTS", list(opts)), \
              mock.patch.object(sshtsf, "ecf_local_socket", return_value=None), \
              mock.patch.object(sshtsf, "waypipe_local_display",
                                return_value=("/run/user/1000/wayland-0", "")), \
              mock.patch.object(sshtsf, "waypipe_remote",
-                               return_value=sshtsf.RemoteWaypipe("", satellite)), \
+                               return_value=sshtsf.RemoteWaypipe("", satellite, beside)), \
              mock.patch.object(sshtsf.os, "execvp") as execvp:
             _, _, err = run_capture(["devbox", "api"])
         return " ".join(execvp.call_args.args[1]), err
@@ -1433,6 +1470,41 @@ class TestXwls(ConfigDirMixin, unittest.TestCase):
         # ... and the knob is the user's word, which a host's no does not undo.
         cmd, _ = self.dry_run(satellite=False, xwls=False, opts=["--xwls"])
         self.assertTrue(cmd.startswith("waypipe --xwls ssh -t devbox "), cmd)
+
+    REMOTE_BIN = ["--remote-bin", "/opt/wp/bin/waypipe"]
+    SERVER = ("sh -c " + shlex.quote('PATH=/opt/wp/bin:"$PATH" exec /opt/wp/bin/waypipe "$@"')
+              + " waypipe")
+
+    def test_a_satellite_beside_remote_bin_gets_its_directory_on_the_path(self):
+        cmd, err = self.dry_run(satellite=True, opts=self.REMOTE_BIN, beside="/opt/wp/bin")
+        self.assertTrue(cmd.startswith(f"waypipe --remote-bin {self.SERVER} --xwls ssh "), cmd)
+        self.assertIn("devbox -> api +waypipe +xwls\n", err)
+
+    def test_the_path_is_set_inside_via(self):
+        cmd, _ = self.dry_run(satellite=True, opts=self.REMOTE_BIN, beside="/opt/wp/bin",
+                              via="distrobox enter dev --")
+        self.assertTrue(cmd.startswith(
+            f"waypipe --remote-bin distrobox enter dev -- {self.SERVER} --xwls ssh "), cmd)
+
+    def test_a_host_bin_under_home_gets_home_on_the_path(self):
+        cmd, _ = self.dry_run(satellite=True, beside="~/.local/bin",
+                              waypipe_bin="~/.local/bin/waypipe")
+        server = "sh -c " + shlex.quote(
+            'PATH="$HOME"/.local/bin:"$PATH" exec "$HOME"/.local/bin/waypipe "$@"') + " waypipe"
+        self.assertTrue(cmd.startswith(f"waypipe --remote-bin {server} --xwls ssh "), cmd)
+
+    def test_without_xwls_remote_bin_is_left_as_it_was(self):
+        # The directory is only for the satellite: a host that says no to
+        # X11, or one never asked for it, starts its server the old way.
+        for xwls, satellite in ((False, True), (None, False)):
+            cmd, _ = self.dry_run(satellite=satellite, xwls=xwls, opts=self.REMOTE_BIN,
+                                  beside="/opt/wp/bin")
+            self.assertTrue(cmd.startswith("waypipe --remote-bin /opt/wp/bin/waypipe ssh "), cmd)
+
+    def test_a_forced_xwls_takes_the_directory_the_probe_could_not_check(self):
+        cmd, _ = self.dry_run(satellite=False, xwls=True, opts=self.REMOTE_BIN,
+                              beside="/opt/wp/bin")
+        self.assertTrue(cmd.startswith(f"waypipe --remote-bin {self.SERVER} --xwls ssh "), cmd)
 
     def test_xwls_survives_a_rewrite_either_way(self):
         for value in (True, False):

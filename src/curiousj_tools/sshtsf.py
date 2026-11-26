@@ -59,8 +59,9 @@ non-interactive ssh gets, or inside the host's via (below). A host's
 waypipe_bin names one elsewhere on the host, and is passed as --remote-bin;
 it runs outside any via, which then wraps the session instead. X11
 applications ride the same forward when the remote has xwayland-satellite
-beside its waypipe (--xwls, which also sets DISPLAY there, over anything
-ssh -X gave); a host's xwls = true/false forces that either way. Extra
+on that PATH too, or in the directory of a waypipe named by path (--xwls,
+which also sets DISPLAY there, over anything ssh -X gave); a host's
+xwls = true/false forces that either way. Extra
 waypipe options (--compress, --no-gpu, ...) go in SSHTSF_WAYPIPE_OPTS. The
 two forwards are independent and compose. A
 waypipe session names the terminal tab HOST:SESSION itself, since the
@@ -1044,17 +1045,37 @@ def remote_path_word(path: str) -> str:
     return shlex.quote(path)
 
 
+def remote_dir_word(path: str) -> str:
+    """remote_path_word for a directory, where a bare ~ is one too."""
+    return '"$HOME"' if path == "~" else remote_path_word(path)
+
+
 class RemoteWaypipe(NamedTuple):
     """The far side's answer about waypipe: why `waypipe ssh` would die there,
-    or "" when it should not, and whether xwayland-satellite is next to it,
-    for --xwls."""
+    or "" when it should not; whether xwayland-satellite is there for
+    --xwls; and the directory the server's PATH needs for it, "" when the
+    PATH has it already."""
     missing: str
     xwls: bool
+    beside: str = ""
 
 
-# What the probe exits with for a waypipe that has no xwayland-satellite
-# beside it: apart from the 1 or 127 of a missing waypipe and ssh's own 255.
+# What the probe exits with for a waypipe that has no xwayland-satellite to
+# run, and for one that has it only in its own directory: apart from the 1
+# or 127 of a missing waypipe and ssh's own 255.
 NO_SATELLITE = 3
+SATELLITE_BESIDE = 4
+
+
+def waypipe_bin_dir(remote_bin: str) -> str:
+    """The directory of a remote waypipe named by path, or "".
+
+    "" for a bare name, which the PATH finds along with its neighbours, and
+    for a --remote-bin that is a command line rather than a path.
+    """
+    if "/" not in remote_bin or len(remote_bin.split()) != 1:
+        return ""
+    return remote_bin.rpartition("/")[0] or "/"
 
 
 def waypipe_remote(target: str, via: str = "", host_bin: str = "") -> RemoteWaypipe:
@@ -1081,8 +1102,16 @@ def waypipe_remote(target: str, via: str = "", host_bin: str = "") -> RemoteWayp
 
     A host's waypipe_bin is a waypipe on the host itself, outside any via:
     it is checked there, and it wins over --remote-bin.
+
+    A waypipe named by path is usually one the PATH misses, and a satellite
+    installed with it is missed the same way, by the probe and by the server,
+    which finds it through PATH and takes no option for it. So the directory
+    is looked in too, and comes back as beside for waypipe_opts to put on
+    the server's PATH -- also when the probe could not ask, for the host
+    whose xwls = true would otherwise be forcing a satellite nothing finds.
     """
     remote_bin = host_bin or waypipe_remote_bin()
+    bin_dir = waypipe_bin_dir(remote_bin)
     if remote_bin:
         check = f"test -x {remote_path_word(remote_bin)}"
         what = f"{remote_bin} is not executable on {target}"
@@ -1091,7 +1120,13 @@ def waypipe_remote(target: str, via: str = "", host_bin: str = "") -> RemoteWayp
         what = f"no waypipe on the non-interactive PATH of {target}"
     # `;` and `||`, which fish takes as well as sh: the host side runs in
     # the login shell, whatever that is.
-    check = f"{check} || exit 1; command -v xwayland-satellite || exit {NO_SATELLITE}"
+    satellite = "command -v xwayland-satellite"
+    if bin_dir:
+        beside = remote_path_word(f"{bin_dir.rstrip('/')}/xwayland-satellite")
+        check = (f"{check} || exit 1; {satellite} || test -x {beside} || exit {NO_SATELLITE}; "
+                 f"{satellite} || exit {SATELLITE_BESIDE}")
+    else:
+        check = f"{check} || exit 1; {satellite} || exit {NO_SATELLITE}"
     if via and not host_bin:
         # sh -c for command -v, a shell builtin that via may not be able to
         # start on its own; sh leaves the PATH as via set it.
@@ -1102,12 +1137,16 @@ def waypipe_remote(target: str, via: str = "", host_bin: str = "") -> RemoteWayp
             sshutil.probe_ssh(target, batch=True) + [check],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
     except (subprocess.TimeoutExpired, OSError):
-        return RemoteWaypipe("", False)
+        return RemoteWaypipe("", False, bin_dir)
     # 255 is ssh itself failing to connect; anything else is the remote
     # shell's verdict.
     if proc.returncode == 0:
         return RemoteWaypipe("", True)
-    if proc.returncode in (NO_SATELLITE, 255):
+    if proc.returncode == SATELLITE_BESIDE and bin_dir:
+        return RemoteWaypipe("", True, bin_dir)
+    if proc.returncode == 255:
+        return RemoteWaypipe("", False, bin_dir)
+    if proc.returncode == NO_SATELLITE:
         return RemoteWaypipe("", False)
     return RemoteWaypipe(what, False)
 
@@ -1125,9 +1164,11 @@ def remote_user_guess(target: str) -> str:
 
 
 class WaypipeForward(NamedTuple):
-    """A Wayland forward that can go ahead, and whether X11 applications
-    ride it too (--xwls)."""
+    """A Wayland forward that can go ahead, whether X11 applications ride
+    it too (--xwls), and the directory the server's PATH needs for that
+    (RemoteWaypipe.beside)."""
     xwls: bool
+    beside: str = ""
 
 
 def waypipe_usable(target: str, via: str = "", host_bin: str = "",
@@ -1143,7 +1184,8 @@ def waypipe_usable(target: str, via: str = "", host_bin: str = "",
     if remote.missing:
         print(f"sshtsf: {remote.missing}; connecting without Wayland", file=sys.stderr)
         return None
-    return WaypipeForward(xwls=remote.xwls if xwls is None else bool(xwls))
+    return WaypipeForward(xwls=remote.xwls if xwls is None else bool(xwls),
+                          beside=remote.beside)
 
 
 class EcfForward(NamedTuple):
@@ -1439,14 +1481,21 @@ def ssh_argv(target: str, script: str, ecf: EcfForward | None,
         # per-connection name is fine, because the session is told the name
         # above, and a prompt hook that re-reads `tmux show-environment` can
         # carry it into the panes that predate this connection.
-        argv = (["waypipe"] + waypipe_opts(via, host_bin, waypipe.xwls)
+        argv = (["waypipe"] + waypipe_opts(via, host_bin, waypipe.xwls, waypipe.beside)
                 + ["ssh"] + argv[1:])
     return argv
 
 
-def waypipe_opts(via: str, host_bin: str = "", xwls: bool = False) -> list[str]:
+def waypipe_opts(via: str, host_bin: str = "", xwls: bool = False,
+                 beside: str = "") -> list[str]:
     """WAYPIPE_OPTS, with --remote-bin replaced by the host's waypipe_bin, or
     else put behind via when there is one, and --xwls added for xwls.
+
+    beside is the waypipe's own directory when the satellite --xwls runs is
+    there and not on the PATH (waypipe_remote). The server then starts
+    through an sh that puts it there, inside via, whose PATH is the one
+    that counts; waypipe's own words for the server follow as "$@". Without
+    --xwls, or with a satellite the PATH finds, --remote-bin is as before.
 
     waypipe hands --remote-bin to ssh as a single word, and ssh joins its
     words for the remote shell to split again, so a value with spaces is
@@ -1458,7 +1507,8 @@ def waypipe_opts(via: str, host_bin: str = "", xwls: bool = False) -> list[str]:
     the remote, so the two are not made to fight.
     """
     opts = list(WAYPIPE_OPTS)
-    if via or host_bin:
+    path = beside if xwls or "--xwls" in opts else ""
+    if via or host_bin or path:
         opts, skip = [], False
         for word in WAYPIPE_OPTS:
             if skip:
@@ -1467,10 +1517,12 @@ def waypipe_opts(via: str, host_bin: str = "", xwls: bool = False) -> list[str]:
                 skip = True
             elif not word.startswith("--remote-bin="):
                 opts.append(word)
-        if host_bin:
-            opts += ["--remote-bin", host_bin]
-        else:
-            opts += ["--remote-bin", f"{via} {waypipe_remote_bin() or 'waypipe'}"]
+        server = host_bin or waypipe_remote_bin() or "waypipe"
+        if path:
+            server = "sh -c " + shlex.quote(
+                f'PATH={remote_dir_word(path)}:"$PATH" exec {remote_path_word(server)} "$@"'
+            ) + " waypipe"
+        opts += ["--remote-bin", server if host_bin else f"{via} {server}".lstrip()]
     if xwls and "--xwls" not in opts:
         opts.append("--xwls")
     return opts
